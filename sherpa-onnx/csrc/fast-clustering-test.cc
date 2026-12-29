@@ -394,5 +394,140 @@ TEST(FastClustering, TestEdgeCasesAndIdenticalRows) {
   for (float s : silhouettes) {
     EXPECT_FLOAT_EQ(s, 0.0f);
   }
+
+  // Include a zero vector row to verify normalization and silhouette handling.
+  std::vector<float> with_zero = {
+      0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f,
+  };
+  std::vector<float> with_zero_copy = with_zero;
+  auto zero_labels =
+      clustering.Cluster(with_zero.data(), 4, 3, &silhouettes);
+  auto zero_expected =
+      ComputeReferenceSilhouettes(with_zero_copy, 4, 3, zero_labels);
+  for (int32_t i = 0; i != 4; ++i) {
+    EXPECT_NEAR(silhouettes[i], zero_expected[i], 1e-5f) << "zero row " << i;
+  }
+  // Include a non-axis-aligned singleton alongside a multi-point cluster so
+  // the singleton guard (counts[c] == 1 -> 0.0) is checked on a vector whose
+  // normalized squared norm is not an exact power of two.
+  std::vector<float> mixed_singleton = {
+      1.0f,  0.1f,  0.0f,  0.99f, 0.12f, 0.01f,
+      -0.6f, 0.7f,  0.3f,
+  };
+  std::vector<float> mixed_singleton_copy = mixed_singleton;
+  auto mixed_labels =
+      clustering.Cluster(mixed_singleton.data(), 3, 3, &silhouettes);
+  auto mixed_expected =
+      ComputeReferenceSilhouettes(mixed_singleton_copy, 3, 3, mixed_labels);
+  for (int32_t i = 0; i != 3; ++i) {
+    EXPECT_FALSE(std::isnan(silhouettes[i])) << "mixed row " << i;
+    EXPECT_NEAR(silhouettes[i], mixed_expected[i], 1e-5f) << "mixed row " << i;
+  }
+}
+
+TEST(FastClustering, TestBlockBoundariesAndSilhouetteParity) {
+  // Exercise sizes below, at, and above the 128-row GEMM threshold and 64-row
+  // strip block size, including non-multiple remainders. Verify both cluster
+  // assignments (exact recovery of the 4 planted groups) and silhouette
+  // accuracy.
+  for (int32_t num_rows : {63, 64, 127, 128, 129, 192, 257}) {
+    const int32_t num_cols = 37;
+    std::vector<float> raw(static_cast<size_t>(num_rows) * num_cols);
+    uint32_t state = static_cast<uint32_t>(num_rows + 11);
+    for (int32_t i = 0; i != num_rows; ++i) {
+      for (int32_t d = 0; d != num_cols; ++d) {
+        state = state * 1664525u + 1013904223u;
+        float noise = ((static_cast<float>(state >> 8) / 8388608.0f) - 1.0f) *
+                      0.05f;
+        raw[static_cast<size_t>(i) * num_cols + d] = noise;
+      }
+
+      raw[static_cast<size_t>(i) * num_cols + (i % 4)] += 1.0f;
+    }
+
+    std::vector<float> buf = raw;
+
+    FastClusteringConfig config;
+    config.num_clusters = 4;
+
+    FastClustering clustering(config);
+    std::vector<float> silhouettes;
+    auto labels =
+        clustering.Cluster(buf.data(), num_rows, num_cols, &silhouettes);
+
+    ASSERT_EQ(labels.size(), static_cast<size_t>(num_rows));
+    ASSERT_EQ(silhouettes.size(), static_cast<size_t>(num_rows));
+
+    for (int32_t a = 0; a != 4; ++a) {
+      for (int32_t b = a + 1; b != 4; ++b) {
+        EXPECT_NE(labels[a], labels[b]) << "num_rows=" << num_rows;
+      }
+    }
+
+    for (int32_t i = 0; i != num_rows; ++i) {
+      EXPECT_EQ(labels[i], labels[i % 4])
+          << "num_rows=" << num_rows << " row=" << i;
+    }
+
+    auto expected =
+        ComputeReferenceSilhouettes(raw, num_rows, num_cols, labels);
+    for (int32_t i = 0; i != num_rows; ++i) {
+      EXPECT_NEAR(silhouettes[i], expected[i], 1e-5f)
+          << "num_rows=" << num_rows << " row=" << i;
+      EXPECT_GT(silhouettes[i], 0.5f)
+          << "num_rows=" << num_rows << " row=" << i;
+    }
+  }
+
+  // Exercise the non-negative cosine dissimilarity clamp in the GEMM strip
+  // path: for D = 7, normalizing all-ones yields 7 * (1/sqrtf(7))^2 > 1.0f,
+  // so an unclamped negative dissimilarity would merge points below
+  // threshold = 0.0 instead of leaving 128 singleton clusters.
+  {
+    const int32_t num_rows = 128;
+    const int32_t num_cols = 7;
+    std::vector<float> identical(static_cast<size_t>(num_rows) * num_cols,
+                                 1.0f);
+    FastClusteringConfig config;
+    config.num_clusters = -1;
+    config.threshold = 0.0f;
+
+    FastClustering clustering(config);
+    std::vector<float> silhouettes;
+    auto labels =
+        clustering.Cluster(identical.data(), num_rows, num_cols, &silhouettes);
+    ASSERT_EQ(labels.size(), static_cast<size_t>(num_rows));
+    ASSERT_EQ(silhouettes.size(), static_cast<size_t>(num_rows));
+    int32_t max_label = *std::max_element(labels.begin(), labels.end());
+    EXPECT_EQ(max_label, num_rows - 1);
+    for (float s : silhouettes) {
+      EXPECT_FLOAT_EQ(s, 0.0f);
+    }
+  }
+
+  // Exercise the GEMM centroid-dot path in ComputeSilhouettes (N >= 128 and
+  // K >= 16) against the independent pairwise cosine reference.
+  {
+    const int32_t num_rows = 128;
+    const int32_t num_cols = 40;
+    const int32_t num_clusters = 20;
+    std::vector<float> raw =
+        MakeDeterministicEmbeddings(num_rows, num_cols, num_clusters, 99u);
+    std::vector<float> buf = raw;
+
+    FastClusteringConfig config;
+    config.num_clusters = num_clusters;
+    FastClustering clustering(config);
+    std::vector<float> silhouettes;
+    auto labels =
+        clustering.Cluster(buf.data(), num_rows, num_cols, &silhouettes);
+    ASSERT_EQ(labels.size(), static_cast<size_t>(num_rows));
+    ASSERT_EQ(silhouettes.size(), static_cast<size_t>(num_rows));
+    auto expected =
+        ComputeReferenceSilhouettes(raw, num_rows, num_cols, labels);
+    for (int32_t i = 0; i != num_rows; ++i) {
+      EXPECT_NEAR(silhouettes[i], expected[i], 1e-5f) << "high-K row " << i;
+    }
+  }
 }
 }  // namespace sherpa_onnx
