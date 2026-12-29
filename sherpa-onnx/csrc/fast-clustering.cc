@@ -52,9 +52,11 @@ class FastClustering::Impl {
         m(features, num_rows, num_cols);
     m.rowwise().normalize();
 
-    std::vector<double> distance((num_rows * (num_rows - 1)) / 2);
+    const size_t num_pairs =
+        (static_cast<size_t>(num_rows) * static_cast<size_t>(num_rows - 1)) / 2;
+    std::vector<double> distance(num_pairs);
 
-    int32_t k = 0;
+    size_t k = 0;
     for (int32_t i = 0; i != num_rows; ++i) {
       auto v = m.row(i);
       for (int32_t j = i + 1; j != num_rows; ++j) {
@@ -70,8 +72,17 @@ class FastClustering::Impl {
       }
     }
 
-    std::vector<int32_t> merge(2 * (num_rows - 1));
-    std::vector<double> height(num_rows - 1);
+    // fastclustercpp::hclust_fast(..., HCLUST_METHOD_COMPLETE, ...) overwrites
+    // distance in place with merged complete-linkage distances, so preserve
+    // the original pairwise distances when silhouettes are requested.
+    std::vector<double> original_distance;
+    if (silhouettes) {
+      original_distance = distance;
+    }
+
+    std::vector<int32_t> merge(static_cast<size_t>(2) *
+                               static_cast<size_t>(num_rows - 1));
+    std::vector<double> height(static_cast<size_t>(num_rows - 1));
 
     fastclustercpp::hclust_fast(num_rows, distance.data(),
                                 fastclustercpp::HCLUST_METHOD_COMPLETE,
@@ -91,7 +102,7 @@ class FastClustering::Impl {
     }
 
     if (silhouettes) {
-      ComputeSilhouettes(distance, labels, num_rows, silhouettes);
+      ComputeSilhouettes(original_distance, labels, num_rows, silhouettes);
     }
 
     return labels;
@@ -118,7 +129,7 @@ class FastClustering::Impl {
     // We only need to calculate pairs row_index < col_index (no need for
     // self-pairs). The distance from point X to Y is the same distance from
     // point Y to X.
-    int32_t distance_matrix_index = 0;
+    size_t distance_matrix_index = 0;
     for (int32_t row_index = 0; row_index != num_rows; ++row_index) {
       size_t row_offset_index = static_cast<size_t>(row_index) * num_clusters;
       for (int32_t col_index = row_index + 1; col_index != num_rows;
